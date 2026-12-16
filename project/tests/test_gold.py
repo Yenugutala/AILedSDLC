@@ -1,101 +1,80 @@
+# tests/test_gold.py
 """
 Gold layer tests — net_settlement_amount column validation.
-
-Runs against a live Databricks workspace via databricks-connect.
-Requires DATABRICKS_HOST and DATABRICKS_TOKEN (or .databrickscfg) to be set.
-
-Usage:
-    pytest tests/test_gold.py -v
+Runs against live Databricks (databricks.connect) or a local SparkSession fallback.
 """
-
 import pytest
 
+GOLD_TABLE = "statestreet.g_statestreet.securities_master"
+TARGET_COLUMN = "net_settlement_amount"
+APPLICABLE_TYPES = ("BOND", "MUNI")          # sub_types where the column must be non-null
+
+
 # ---------------------------------------------------------------------------
-# Session-scoped SparkSession — prefer databricks.connect; fall back to local
+# Session-scoped SparkSession — tries databricks.connect first, falls back
+# to a local session so the file is importable in CI without a live cluster.
 # ---------------------------------------------------------------------------
 @pytest.fixture(scope="session")
 def spark():
     try:
         from databricks.connect import DatabricksSession
-        session = DatabricksSession.builder.getOrCreate()
-    except ImportError:
+        return DatabricksSession.builder.getOrCreate()
+    except Exception:
         from pyspark.sql import SparkSession
-        session = (
+        return (
             SparkSession.builder
-            .master("local[2]")
+            .master("local[1]")
             .appName("gold-tests")
             .getOrCreate()
         )
-    yield session
-    session.stop()
 
-
-GOLD_TABLE = "statestreet.g_statestreet.securities_master"
 
 # ---------------------------------------------------------------------------
-# Test 1 — column exists in schema
+# Test 1 — Column exists in the Gold table schema
 # ---------------------------------------------------------------------------
 def test_net_settlement_amount_column_exists(spark):
     """
-    net_settlement_amount must be present in the securities_master schema.
-
-    Validates that the Developer Agent wrote the column to the Gold DDL and
-    the table has been deployed/refreshed in Databricks.
+    net_settlement_amount must be present in securities_master schema.
+    Validates that the Developer Agent wrote the column to the Gold DDL
+    and the Gold job ran successfully in Databricks.
     """
     df = spark.table(GOLD_TABLE)
-    column_names = [field.name for field in df.schema.fields]
-
-    assert "net_settlement_amount" in column_names, (
-        f"Column 'net_settlement_amount' not found in {GOLD_TABLE}. "
-        f"Found columns: {column_names}"
+    assert TARGET_COLUMN in df.columns, (
+        f"Column '{TARGET_COLUMN}' not found in {GOLD_TABLE}. "
+        f"Columns present: {df.columns}"
     )
 
 
 # ---------------------------------------------------------------------------
-# Test 2 — non-null values for applicable security types (BOND, MUNI)
+# Test 2 — Column produces non-null values for BOND and MUNI sub_types
 # ---------------------------------------------------------------------------
-def test_net_settlement_amount_non_null_for_bonds(spark):
+def test_net_settlement_amount_non_null_for_debt_securities(spark):
     """
-    For BOND and MUNI securities where current_face_value and coupon_rate are
-    both populated, net_settlement_amount must be non-null.
+    net_settlement_amount must be non-null for every BOND and MUNI row
+    that has both current_face_value and a latest_coupon_rate available.
 
-    The proxy formula is: current_face_value × (1 + coupon_rate).
-    Rows that genuinely lack face value or coupon data may remain NULL — this
-    test only asserts that at least one qualifying row carries a non-null result,
-    confirming the formula executes correctly end-to-end.
+    Rows where current_face_value IS NULL or coupon_rate IS NULL legitimately
+    produce NULL — those are excluded from the assertion.
     """
-    from pyspark.sql import functions as F
+    df = spark.table(GOLD_TABLE)
 
-    qualifying_rows_with_nulls = (
-        spark.table(GOLD_TABLE)
-        .filter(
-            (F.col("type") == "DEBT")
-            & (F.col("sub_type").isin("BOND", "MUNI"))
-            & F.col("current_face_value").isNotNull()
-            & F.col("latest_coupon_rate").isNotNull()
-            & F.col("net_settlement_amount").isNull()
+    # Rows that have all inputs → result MUST be non-null
+    eligible = (
+        df.filter(
+            f"sub_type IN {APPLICABLE_TYPES} "
+            f"AND current_face_value IS NOT NULL "
+            f"AND latest_coupon_rate IS NOT NULL"
         )
-        .count()
     )
+    total_eligible = eligible.count()
+    null_results = eligible.filter(f"{TARGET_COLUMN} IS NULL").count()
 
-    at_least_one_populated = (
-        spark.table(GOLD_TABLE)
-        .filter(
-            (F.col("type") == "DEBT")
-            & (F.col("sub_type").isin("BOND", "MUNI"))
-            & F.col("net_settlement_amount").isNotNull()
-        )
-        .count()
+    assert total_eligible > 0, (
+        f"No BOND/MUNI rows with non-null current_face_value and latest_coupon_rate "
+        f"found in {GOLD_TABLE}. Cannot validate {TARGET_COLUMN}."
     )
-
-    assert qualifying_rows_with_nulls == 0, (
-        f"{qualifying_rows_with_nulls} BOND/MUNI row(s) have both current_face_value "
-        f"and latest_coupon_rate populated but net_settlement_amount is NULL. "
-        f"Check the CASE expression in 05_gold_build.sql."
-    )
-
-    assert at_least_one_populated > 0, (
-        f"No BOND or MUNI rows have a non-null net_settlement_amount in {GOLD_TABLE}. "
-        f"Verify that the Silver bond and coupon tables contain data and that "
-        f"05_gold_build.sql was redeployed after the column was added."
+    assert null_results == 0, (
+        f"{null_results}/{total_eligible} eligible BOND/MUNI rows have "
+        f"NULL {TARGET_COLUMN} despite non-null inputs. "
+        f"Check the formula: current_face_value * (1.0 + latest_coupon_rate)."
     )
